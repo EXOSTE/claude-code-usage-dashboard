@@ -22,6 +22,9 @@ Node ≥ 18 sans dépendance : `server.mjs` (lecture + agrégation), `index.html
   l'historique la garde (marquée `archived`). Ne jamais vider ce dossier sans demander.
 
 ## Pièges connus
+- Ne JAMAIS lire un journal en entier comme texte (`readFile(f, 'utf8')`) : un .jsonl de session dépasse
+  vite 500 Mo, au-delà de la taille maximale d'une chaîne Node (« Invalid string length », tout le tableau tombe).
+  Passer par `readLines` (flux, ligne par ligne, reprise à l'octet où le balayage précédent s'est arrêté).
 - Un message API = plusieurs lignes (une par bloc) : dédoublonner par `message.id:requestId`, garder le compteur le plus grand.
 - Le projet d'une session = `cwd` de sa première ligne (Claude fait des `cd` dans des sous-dossiers). Normaliser les `\` de Windows.
 - Tarifs codés en dur dans `pricing.mjs` (relevés 2026-10-06) : ajouter chaque nouveau modèle, sinon les colonnes de coût disparaissent.
@@ -35,6 +38,7 @@ Node ≥ 18 sans dépendance : `server.mjs` (lecture + agrégation), `index.html
 - macOS testé en conditions réelles. Linux (systemd et .desktop) et Windows : installation/désinstallation vérifiées en CI (`.github/workflows/install.yml`), mais pas le démarrage après une vraie ouverture de session.
 
 ## Journal des améliorations (ajout seul, le plus récent en haut)
+- 2026-12-10 : journaux lus en flux et de façon incrémentale (un .jsonl de 478 Mo faisait planter chaque balayage depuis le 8 déc.).
 - 2026-10-23 : README corrigé sur Cowork : tokens non lisibles sur macOS (cloud et VM), seule la courbe du forfait le suit.
 - 2026-10-23 : sessions Cowork locales comptées (tuile + projet « Cowork (Claude Desktop) ») ; courbe d'utilisation du forfait 5 h / 7 jours ; démo avec Cowork et forfait.
 - 2026-10-23 : tableaux sans colonne coupée de 1280 à 1600 px (« Par modèle » sur 3/5 de ligne, projets et sessions en pleine largeur) ; captures regénérées.

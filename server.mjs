@@ -11,7 +11,8 @@
 // Une session Cowork exécutée dans le cloud ne laisse rien sur le disque : seule la courbe
 // d'utilisation du forfait (plan-usage-history.json, relevée par l'app) en garde une trace.
 import { createServer } from 'node:http';
-import { readdir, readFile, stat, appendFile, writeFile, rename, mkdir } from 'node:fs/promises';
+import { readdir, readFile, stat, appendFile, writeFile, rename, mkdir, open } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { join, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,7 +38,38 @@ const PLAN_FILE = process.env.CLAUDE_PLAN_USAGE_FILE || join(APP_DATA, 'plan-usa
 const COWORK_PROJECT = 'Cowork (Claude Desktop)';
 
 // Cache par fichier : on ne relit un .jsonl que si sa taille ou sa date a changé.
-const fileCache = new Map(); // path -> { key, entries, titles }
+const fileCache = new Map(); // path -> { ino, offset, mtimeMs, parser }
+
+// Lecture ligne par ligne, sans jamais charger un fichier entier en mémoire comme texte :
+// un journal de session peut dépasser plusieurs centaines de Mo, au-delà de la taille maximale
+// d'une chaîne JavaScript (« Invalid string length »). Commence à l'octet `start` et renvoie
+// l'octet qui suit la dernière ligne complète, pour reprendre de là au prochain balayage.
+// Avec `partial`, la dernière ligne sans saut de ligne final est aussi lue (fichier terminé).
+// L'octet juste avant `offset` est-il un saut de ligne ? (vérifie qu'on reprend bien entre deux lignes)
+async function endsLine(path, offset) {
+  const fh = await open(path, 'r').catch(() => null);
+  if (!fh) return false;
+  try {
+    const b = Buffer.alloc(1);
+    await fh.read(b, 0, 1, offset - 1);
+    return b[0] === 0x0a;
+  } finally { await fh.close(); }
+}
+
+async function readLines(path, start, onLine, { partial = false } = {}) {
+  let rest = Buffer.alloc(0), pos = start;
+  for await (const chunk of createReadStream(path, { start, highWaterMark: 1 << 20 })) {
+    let buf = rest.length ? Buffer.concat([rest, chunk]) : chunk, from = 0, nl;
+    while ((nl = buf.indexOf(0x0a, from)) !== -1) {
+      if (nl > from) onLine(buf.subarray(from, nl));
+      pos += nl - from + 1;
+      from = nl + 1;
+    }
+    rest = buf.subarray(from);
+  }
+  if (partial && rest.length) { onLine(rest); pos += rest.length; }
+  return pos;
+}
 
 async function walk(dir, keep = name => name.endsWith('.jsonl')) {
   const out = [];
@@ -61,28 +93,32 @@ function projectName(cwd) {
 const sessionOf = (r, fallback) => r.sessionId ?? r.session_id ?? fallback;
 const timeOf = r => Date.parse(r.timestamp ?? r._audit_timestamp ?? r.created_at ?? '');
 
-function parseFile(text, fileSession, source = 'code', fileTime = Date.now()) {
+// Analyse d'un journal, ligne par ligne. L'état (appels, titres, projet de chaque session) est
+// gardé entre deux balayages : on ne lit ensuite que les lignes ajoutées depuis.
+function createParser(fileSession, source = 'code') {
   const entries = [];
   const titles = {}; // sessionId -> { custom, ai }
   // Le projet d'une session = le dossier où elle a été lancée. Le cwd des lignes suivantes
   // change dès que Claude fait un `cd` dans un sous-dossier (src, lib…), on ne le suit donc pas.
   const sessionProject = {};
-  for (const line of text.split('\n')) {
-    const isUsage = line.includes('"usage"');
-    const isTitle = !isUsage && line.includes('-title"');
-    if (!isUsage && !isTitle) continue;
+  const parser = { entries, titles, fileTime: Date.now(), line: buf => parseLine(buf) };
+  // Seules les lignes qui contiennent ces marqueurs sont décodées : les autres (souvent les plus
+  // grosses : contenus de fichiers, sorties d'outils) sont sautées sans être converties en texte.
+  function parseLine(buf) {
+    const isUsage = buf.includes('"usage"');
+    if (!isUsage && !buf.includes('-title"')) return;
     let r;
-    try { r = JSON.parse(line); } catch { continue; }
+    try { r = JSON.parse(buf.toString('utf8')); } catch { return; }
     if (r.type === 'custom-title' || r.type === 'ai-title') {
       const t = (titles[sessionOf(r, fileSession)] ??= {});
       if (r.customTitle) t.custom = r.customTitle;
       if (r.aiTitle) t.ai = r.aiTitle;
-      continue;
+      return;
     }
     const m = r.message;
     // Cowork n'écrit pas toujours `type` : on se fie alors au rôle du message, mais seulement pour lui.
     const isAssistant = r.type === 'assistant' || (source === 'cowork' && m?.role === 'assistant');
-    if (!isAssistant || !m?.usage || m.model === '<synthetic>') continue;
+    if (!isAssistant || !m?.usage || m.model === '<synthetic>') return;
     const u = m.usage;
     const session = sessionOf(r, fileSession);
     const t = timeOf(r);
@@ -93,7 +129,7 @@ function parseFile(text, fileSession, source = 'code', fileTime = Date.now()) {
       // donc dédoublonné, et keepMax garde la copie au compteur le plus complet.
       key: `${m.id}:${r.requestId ?? r.request_id ?? ''}`,
       // Sans date lisible, l'appel est placé à la date du fichier, et signalé (undated) sur la page.
-      t: Number.isFinite(t) ? t : fileTime,
+      t: Number.isFinite(t) ? t : parser.fileTime,
       ...(Number.isFinite(t) ? {} : { undated: true }),
       model: m.model,
       // Le cwd d'une session Cowork est un dossier de sa machine virtuelle : il ne dit rien d'utile.
@@ -110,7 +146,7 @@ function parseFile(text, fileSession, source = 'code', fileTime = Date.now()) {
       speed: u.speed ?? 'standard',
     });
   }
-  return { entries, titles };
+  return parser;
 }
 
 const total = e => e.input + e.output + e.cacheWrite + e.cacheRead;
@@ -135,19 +171,26 @@ let historyLoaded = null;
 function loadHistory() {
   historyLoaded ??= (async () => {
     await mkdir(HISTORY_DIR, { recursive: true });
-    const text = await readFile(CALLS_FILE, 'utf8').catch(() => '');
     let lines = 0;
-    for (const line of text.split('\n')) {
-      if (!line) continue;
+    await readLines(CALLS_FILE, 0, buf => {
       lines++;
       let e;
-      try { e = JSON.parse(line); } catch { continue; } // ligne tronquée par un arrêt brutal
+      try { e = JSON.parse(buf.toString('utf8')); } catch { return; } // ligne tronquée par un arrêt brutal
       keepMax(history, e);
-    }
+    }, { partial: true }).catch(err => { if (err.code !== 'ENOENT') throw err; });
     // Les versions intermédiaires d'un même appel s'accumulent : on réécrit le fichier
     // compacté (temporaire puis renommage) quand plus d'un quart des lignes sont périmées.
     if (lines > history.size * 1.25) {
-      await writeFile(CALLS_FILE + '.tmp', [...history.values()].map(e => JSON.stringify(e)).join('\n') + '\n');
+      // Écrit par paquets : l'historique entier en une seule chaîne pourrait lui aussi dépasser la limite.
+      const fh = await open(CALLS_FILE + '.tmp', 'w');
+      try {
+        let batch = [];
+        for (const e of history.values()) {
+          batch.push(JSON.stringify(e));
+          if (batch.length === 10_000) { await fh.write(batch.join('\n') + '\n'); batch = []; }
+        }
+        if (batch.length) await fh.write(batch.join('\n') + '\n');
+      } finally { await fh.close(); }
       await rename(CALLS_FILE + '.tmp', CALLS_FILE);
       console.log(`Historique compacté : ${lines} → ${history.size} lignes`);
     }
@@ -271,19 +314,38 @@ function refresh() {
     for (const f of files) {
       const s = await stat(f).catch(() => null);
       if (!s) continue;
-      const key = `${s.size}:${s.mtimeMs}`;
       let c = fileCache.get(f);
-      if (!c || c.key !== key) {
+      // Un journal est complété par la fin : on reprend là où on s'était arrêté. S'il a été remplacé
+      // (autre inode), raccourci, ou réécrit sur place (l'octet avant la reprise n'est plus un saut
+      // de ligne), on le relit en entier.
+      if (c && c.offset > 0 && s.mtimeMs !== c.mtimeMs && s.size >= c.offset && !(await endsLine(f, c.offset))) c = null;
+      if (!c || c.ino !== s.ino || s.size < c.offset) {
         const source = isCowork.has(f) ? 'cowork' : 'code';
         // audit.jsonl est rangé dans le dossier local_<id> de sa session : c'est son identifiant par défaut.
         const fileSession = basename(f) === 'audit.jsonl' ? basename(dirname(f)) : basename(f, '.jsonl');
-        c = { key, ...parseFile(await readFile(f, 'utf8'), fileSession, source, s.mtimeMs) };
+        c = { ino: s.ino, offset: 0, mtimeMs: -1, parser: createParser(fileSession, source) };
         fileCache.set(f, c);
       }
-      for (const [id, t] of Object.entries(c.titles)) Object.assign(titles[id] ??= {}, t);
+      // Une dernière ligne sans saut de ligne est en cours d'écriture… sauf si le fichier ne bouge
+      // plus depuis une minute : elle est alors complète (session interrompue) et on la lit.
+      const settled = Date.now() - s.mtimeMs > 60_000;
+      if (s.size > c.offset || s.mtimeMs !== c.mtimeMs) {
+        c.parser.fileTime = s.mtimeMs;
+        try {
+          c.offset = await readLines(f, c.offset, c.parser.line, { partial: settled });
+          c.mtimeMs = s.mtimeMs;
+        } catch (err) {
+          // Fichier illisible ou supprimé en cours de lecture : on repartira de zéro, sans garder
+          // les lignes à moitié lues (elles seraient sinon ajoutées une seconde fois).
+          console.error(`Lecture impossible de ${f} :`, err.message);
+          fileCache.delete(f);
+          continue;
+        }
+      }
+      for (const [id, t] of Object.entries(c.parser.titles)) Object.assign(titles[id] ??= {}, t);
       // Pendant le streaming, les premières lignes d'un message portent un compteur provisoire :
       // on garde la version la plus complète (la plus grande).
-      for (const e of c.entries) {
+      for (const e of c.parser.entries) {
         if (e.source === 'cowork' && alias[e.session]) e.session = alias[e.session];
         keepMax(byKey, e);
       }
